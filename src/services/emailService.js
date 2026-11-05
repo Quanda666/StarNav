@@ -453,7 +453,9 @@ export async function notifySubmission(env, event = {}) {
 }
 
 /**
- * 审核结果 → 通知提交者（若填了邮箱）与管理员。
+ * 审核结果 → 通知提交者。
+ * 提交者没填邮箱时不发送，也不回落到管理员收件人——
+ * 否则就等于「自己审核完再给自己发一封收录结果通知」，没有意义。
  *
  * @param {object} env
  * @param {{site:object, approved:boolean, reason?:string, submitterEmail?:string, siteUrl?:string, totalSites?:number}} event
@@ -464,8 +466,10 @@ export async function notifyReviewDecision(env, event = {}) {
     if (settings.enabled !== 'true' || settings.notifyReview !== 'true') {
       return { ok: false, skipped: true, reason: '未开启「审核结果通知」' };
     }
-    const to = parseRecipients(event.submitterEmail);
-    const recipients = to.length ? to : settings.recipientList;
+    const recipients = parseRecipients(event.submitterEmail);
+    if (!recipients.length) {
+      return { ok: false, skipped: true, reason: '提交者未填写邮箱，不发送审核结果通知' };
+    }
     return await sendTemplatedEmail(env, {
       template: event.approved ? 'approved' : 'rejected',
       data: {

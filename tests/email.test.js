@@ -12,7 +12,7 @@ import {
   describeSmtpAuthFailure,
 } from '../src/lib/smtpClient.js';
 import { renderEmail, EMAIL_TEMPLATES } from '../src/services/emailTemplates.js';
-import { parseRecipients, checkEmailReadiness } from '../src/services/emailService.js';
+import { parseRecipients, checkEmailReadiness, notifyReviewDecision, notifySubmission } from '../src/services/emailService.js';
 
 // ─── 最小 SMTP 服务器（用于端到端验证协议实现）──────────────
 
@@ -357,4 +357,108 @@ test('535 诊断：用户名不是完整邮箱时提醒', () => {
 test('非认证类错误不附加认证建议', () => {
   assert.equal(describeSmtpAuthFailure({ code: 550, stage: 'rcpt-to' }, { host: 'smtp.qq.com' }), '');
   assert.equal(describeSmtpAuthFailure({ code: 0, stage: 'greeting' }, { host: 'smtp.qq.com' }), '');
+});
+
+// ─── 通知收件人策略 ───────────────────────────────────────
+// 只需要读设置的场景，用一个按 key 返回值的假 D1 即可（不产生任何真实发送）。
+
+function fakeSettingsEnv(values = {}) {
+  const rows = new Map(Object.entries(values));
+  const kv = new Map();
+  return {
+    NAV_DB: {
+      prepare() {
+        return {
+          bind(key) {
+            return {
+              first: async () => (rows.has(key) ? { value: rows.get(key) } : null),
+              run: async () => ({}),
+            };
+          },
+        };
+      },
+    },
+    NAV_AUTH: {
+      get: async (key) => (kv.has(key) ? kv.get(key) : null),
+      put: async (key, value) => { kv.set(key, value); },
+    },
+  };
+}
+
+// 把 fetch 换掉，只为捕获「发给了谁、主题是什么」，不做真实请求。
+async function captureSend(run) {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    let body = null;
+    try { body = JSON.parse(options.body); } catch { body = null; }
+    calls.push({ url: String(url), body });
+    return new Response(JSON.stringify({ id: 'fake-id' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const result = await run();
+    return { calls, result };
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+const sendableEnv = () => fakeSettingsEnv({
+  'email.enabled': 'true',
+  'email.notifySubmission': 'true',
+  'email.notifyReview': 'true',
+  'email.provider': 'resend',
+  'email.apiKey': 're_fake',
+  'email.fromAddress': 'noreply@example.com',
+  'email.recipients': 'admin@example.com',
+});
+
+test('新书签提交提醒：提交者没填邮箱也照常发给管理员收件人', async () => {
+  const { calls, result } = await captureSend(() => notifySubmission(sendableEnv(), {
+    site: { name: 'A 站', url: 'https://a.example/', catelog: '工具' },
+    siteId: 1,
+    totalPending: 2,
+    siteUrl: 'https://nav.example.com',
+  }));
+
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 1, '提交提醒应真的发一封');
+  assert.deepEqual(calls[0].body.to, ['admin@example.com'], '提交提醒收件人＝后台配置的收件人');
+  assert.match(calls[0].body.subject, /新书签提交/);
+});
+
+test('审核结果通知：只发给提交者邮箱，不再回落到管理员收件人', async () => {
+  const { calls, result } = await captureSend(() => notifyReviewDecision(sendableEnv(), {
+    approved: true,
+    submitterEmail: 'user@example.com',
+    site: { name: 'A 站' },
+    siteUrl: 'https://nav.example.com',
+  }));
+
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body.to, ['user@example.com'], '收录结果只发给提交者');
+});
+
+test('审核结果通知：提交者未填邮箱时直接跳过，不回落到管理员收件人', async () => {
+  const { calls, result } = await captureSend(() => notifyReviewDecision(sendableEnv(), { approved: true, submitterEmail: '', site: { name: 'A' } }));
+
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /未填写邮箱/);
+  assert.equal(calls.length, 0, '不应该发出任何邮件');
+
+  const invalid = await notifyReviewDecision(sendableEnv(), { approved: false, submitterEmail: 'not-an-email', site: {} });
+  assert.equal(invalid.skipped, true);
+});
+
+test('审核结果通知：未开启开关时也跳过', async () => {
+  const env = fakeSettingsEnv({
+    'email.enabled': 'true',
+    'email.notifyReview': 'false',
+    'email.recipients': 'admin@example.com',
+  });
+  const skipped = await notifyReviewDecision(env, { approved: true, submitterEmail: 'user@example.com', site: {} });
+  assert.equal(skipped.skipped, true);
+  assert.match(skipped.reason, /未开启/);
 });
