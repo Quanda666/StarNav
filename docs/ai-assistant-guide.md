@@ -56,12 +56,10 @@
 
 | 后端 | 需要 Key | 说明 |
 |---|---|---|
-| 秘塔 AI 搜索（Metaso） | 是 | 中文效果最好，按次计费，免费额度可试用；Key 在 [metaso.cn/search-api/api-keys](https://metaso.cn/search-api/api-keys) 申请 |
-| Tavily | 是 | 推荐，专为 LLM 设计，直接返回摘要，免费额度够个人站点 |
-| Serper | 是 | Google 结果，速度快 |
-| Brave Search API | 是 | 有免费额度 |
-| SearXNG | 否 | 自建实例，填实例地址即可（需允许 JSON 输出） |
+| Bing（默认） | 否 | 走 Bing 的结果页 RSS 输出，免 Key、响应快，中英文都能用；可能被限流，失败时换其他后端即可 |
 | DuckDuckGo | 否 | 免 Key 兜底，可能被限流或被拦截，仅作应急 |
+| Tavily | 是 | 专为 LLM 设计，直接返回摘要，免费额度够个人站点 |
+| 秘塔 AI 搜索（Metaso） | 是 | 中文效果最好，按次计费，免费额度可试用；Key 在 [metaso.cn/search-api/api-keys](https://metaso.cn/search-api/api-keys) 申请。它是「AI 搜索」，服务端要先生成结果，响应明显偏慢，因此单独给了 25 秒超时 |
 
 可选项：
 

@@ -4,7 +4,7 @@ import { EMAIL_PROVIDERS } from '../../services/emailService.js';
 // 选项列表在服务端就渲染好：即使浏览器缓存了旧版 admin.js（未重新拉取），
 // 下拉框也不会是空的、点不动——避免“页面新、脚本旧”导致的不可用。
 const webSearchProviderOptions = WEB_SEARCH_PROVIDERS
-  .map((provider) => `<option value="${provider.id}">${provider.label}</option>`)
+  .map((provider) => `<option value="${provider.id}" data-needs-key="${provider.needsKey ? '1' : '0'}">${provider.label}</option>`)
   .join('');
 const emailProviderOptions = EMAIL_PROVIDERS
   .map((provider) => `<option value="${provider.id}">${provider.label}</option>`)
@@ -624,7 +624,7 @@ export const adminHtml = `<!DOCTYPE html>
           <div class="page-head" style="padding:0 0 8px;">
             <div>
               <h3>联网搜索</h3>
-              <p class="category-hint">让 AI 小助理能参考站外信息（新闻、官网、最新动态）。未启用时只使用本站书签，问答不受影响。</p>
+              <p class="category-hint">让 AI 小助理能参考站外信息（新闻、官网、最新动态）。未启用时只使用本站书签，问答不受影响。默认用 Bing（免 Key），也可切换 DuckDuckGo / Tavily / 秘塔。</p>
             </div>
           </div>
           <div class="token-form-grid">
@@ -644,10 +644,6 @@ export const adminHtml = `<!DOCTYPE html>
                 <input type="password" id="webSearchApiKey" autocomplete="off" placeholder="留空表示不修改现有 Key">
                 <button type="button" id="toggleWebSearchApiKey">显示</button>
               </div>
-            </div>
-            <div class="token-span-2" id="webSearchBaseUrlRow">
-              <label for="webSearchBaseUrl">SearXNG 实例地址</label>
-              <input type="text" id="webSearchBaseUrl" placeholder="https://searxng.example.com">
             </div>
           </div>
           <div class="ai-actions">

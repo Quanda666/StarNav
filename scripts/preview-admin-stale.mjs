@@ -12,7 +12,7 @@ const stub = `
 <script>
 window.__REQUESTS__ = [];
 const WEB_SEARCH_PAYLOAD = ${JSON.stringify({
-  enabled: 'true', provider: 'duckduckgo', apiKey: '', baseUrl: '', maxResults: '5', autoMode: 'false', configured: false,
+  enabled: 'true', provider: 'bing', apiKey: '', maxResults: '5', autoMode: 'false', configured: false,
   providers: WEB_SEARCH_PROVIDERS,
 })};
 window.fetch = async function (url, options) {

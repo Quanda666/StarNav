@@ -12,9 +12,8 @@ const stub = `
 window.__REQUESTS__ = [];
 const WEB_SEARCH_PAYLOAD = ${JSON.stringify({
   enabled: 'true',
-  provider: 'duckduckgo',
+  provider: 'bing',
   apiKey: '',
-  baseUrl: '',
   maxResults: '5',
   autoMode: 'false',
   configured: false,

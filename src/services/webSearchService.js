@@ -1,11 +1,11 @@
 // 联网搜索：为 AI 小助理提供站外信息（可选能力，未配置时完全不影响站内问答）。
 //
-// 支持的后端（按易用度排序）：
-//   - tavily    ：POST https://api.tavily.com/search        （需要 API Key，专为 LLM 设计，返回摘要）
-//   - serper    ：POST https://google.serper.dev/search     （需要 API Key，Google 结果）
-//   - brave     ：GET  https://api.search.brave.com/res/v1/web/search（需要 API Key）
-//   - searxng   ：GET  {baseUrl}/search?format=json         （自建实例，无需 Key）
+// 支持的后端（默认 bing）：
+//   - bing      ：GET  https://www.bing.com/search?q=...&format=rss（免 Key，RSS 结果，默认后端）
 //   - duckduckgo：免 Key 兜底（html/lite 端点，可能被限流或拦截，属尽力而为）
+//   - tavily    ：POST https://api.tavily.com/search        （需要 API Key，专为 LLM 设计，返回摘要）
+//   - metaso    ：POST https://metaso.cn/api/open/search/v2 （需要 API Key，秘塔 AI 搜索，中文效果好、按次计费；
+//                  服务端要先生成结果，响应明显偏慢，因此单独放宽超时，见 METASO_TIMEOUT_MS）
 //
 // 所有出站请求都走 safeFetch（禁内网、逐跳校验），并带超时与响应体大小上限。
 
@@ -17,23 +17,23 @@ import { safeFetch, readTextWithLimit } from '../lib/ssrf.js';
 const SEARCH_PREFIX = 'search.';
 const MAX_RESULTS = 8;
 const REQUEST_TIMEOUT_MS = 9000;
+// 秘塔是「AI 搜索」，要等服务端生成完结果才返回，9 秒经常不够（前台表现为
+// “搜索失败：The operation was aborted due to timeout”），因此单独放宽。
+const METASO_TIMEOUT_MS = 25000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 
+// 只保留这 4 个后端；默认 bing（免 Key）。
 export const WEB_SEARCH_PROVIDERS = [
-  { id: 'none', label: '关闭', needsKey: false, needsBaseUrl: false },
-  { id: 'metaso', label: '秘塔 AI 搜索（Metaso，中文效果好，按次计费）', needsKey: true, needsBaseUrl: false },
-  { id: 'tavily', label: 'Tavily（推荐，返回摘要）', needsKey: true, needsBaseUrl: false },
-  { id: 'serper', label: 'Serper（Google 结果）', needsKey: true, needsBaseUrl: false },
-  { id: 'brave', label: 'Brave Search API', needsKey: true, needsBaseUrl: false },
-  { id: 'searxng', label: 'SearXNG 自建实例', needsKey: false, needsBaseUrl: true },
-  { id: 'duckduckgo', label: 'DuckDuckGo（免 Key 兜底）', needsKey: false, needsBaseUrl: false },
+  { id: 'bing', label: 'Bing（默认，免 Key）', needsKey: false },
+  { id: 'duckduckgo', label: 'DuckDuckGo（免 Key 兜底）', needsKey: false },
+  { id: 'tavily', label: 'Tavily（返回摘要，需 Key）', needsKey: true },
+  { id: 'metaso', label: '秘塔 AI 搜索（Metaso，中文效果好，需 Key）', needsKey: true },
 ];
 
 export const DEFAULT_WEB_SEARCH_SETTINGS = {
   enabled: 'false',
-  provider: 'duckduckgo',
+  provider: 'bing',
   apiKey: '',
-  baseUrl: '',
   maxResults: '5',
   autoMode: 'false',
 };
@@ -48,7 +48,12 @@ function providerNeedsKey(provider) {
 
 export function normalizeProvider(value) {
   const id = cleanText(value).toLowerCase();
-  return WEB_SEARCH_PROVIDERS.some((item) => item.id === id) ? id : 'duckduckgo';
+  return WEB_SEARCH_PROVIDERS.some((item) => item.id === id) ? id : 'bing';
+}
+
+/** 各后端的实际超时（秘塔单独放宽）。 */
+function providerTimeoutMs(provider) {
+  return provider === 'metaso' ? METASO_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
 }
 
 /**
@@ -85,13 +90,11 @@ export async function getWebSearchSettings(env, { includeSecret = false } = {}) 
 export async function updateWebSearchSettings(env, payload = {}) {
   const provider = normalizeProvider(payload.provider);
   const maxResults = String(Math.max(1, Math.min(MAX_RESULTS, Number(payload.maxResults) || 5)));
-  const baseUrl = cleanText(payload.baseUrl).slice(0, 300);
 
   await setSetting(env, `${SEARCH_PREFIX}enabled`, boolString(payload.enabled));
   await setSetting(env, `${SEARCH_PREFIX}provider`, provider);
   await setSetting(env, `${SEARCH_PREFIX}maxResults`, maxResults);
   await setSetting(env, `${SEARCH_PREFIX}autoMode`, boolString(payload.autoMode));
-  await setSetting(env, `${SEARCH_PREFIX}baseUrl`, baseUrl);
 
   const apiKey = cleanText(payload.apiKey);
   if (apiKey && apiKey !== '********') {
@@ -227,6 +230,59 @@ export function parseDuckDuckGoLite(html = '', limit = 5) {
 }
 
 /**
+ * 解码 XML/HTML 实体（RSS 里标题与摘要常带转义，纯函数）。
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function decodeXmlEntities(value = '') {
+  const cdata = (match, inner) => inner;
+  return String(value)
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, cdata)
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex) => codePointToChar(parseInt(hex, 16), match))
+    .replace(/&#(\d+);/g, (match, dec) => codePointToChar(Number(dec), match))
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&');
+}
+
+function codePointToChar(code, fallback = '') {
+  return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : fallback;
+}
+
+function extractXmlTag(block = '', tag = '') {
+  const match = String(block).match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
+  return match ? decodeXmlEntities(match[1]).trim() : '';
+}
+
+/**
+ * 解析 Bing RSS 结果（纯函数，便于单测）。
+ * Bing 没有公开的免费搜索 API，这里用它的 RSS 输出（`&format=rss`），
+ * 结构与 RSS 2.0 一致：channel 里为多条 <item>。
+ *
+ * @param {string} xml
+ * @param {number} [limit]
+ * @returns {Array<{title:string,url:string,snippet:string}>}
+ */
+export function parseBingRss(xml = '', limit = 5) {
+  const text = String(xml || '');
+  const items = text.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
+  const results = [];
+  for (const item of items) {
+    const url = extractXmlTag(item, 'link');
+    const title = stripHtml(extractXmlTag(item, 'title'));
+    const snippet = stripHtml(extractXmlTag(item, 'description'));
+    if (!url || !title) continue;
+    results.push({ title, url, snippet });
+    if (results.length >= limit) break;
+  }
+  return normalizeSearchResults(results, limit);
+}
+
+/**
  * 归一化不同后端返回的结果数组（纯函数）。
  *
  * @param {Array} items
@@ -249,8 +305,8 @@ export function normalizeSearchResults(items = [], limit = 5) {
   return results;
 }
 
-async function fetchJson(url, options = {}) {
-  const response = await safeFetch(url, { ...options, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+async function fetchJson(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const response = await safeFetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
   const text = await readTextWithLimit(response, MAX_RESPONSE_BYTES);
   if (!response.ok) {
     throw new Error(`${response.status} ${text.slice(0, 160)}`);
@@ -265,6 +321,24 @@ async function fetchJson(url, options = {}) {
 // 秘塔 AI 搜索：官方 SDK 走 POST https://metaso.cn/api/open/search/v2，
 // 请求体 { question, lang, stream }，Bearer Key，结果在 data.webpages[].
 // 不同接入方式返回字段名有差异，因此解析做容错，并在无法识别时回携字段名便于排查。
+// 注意：接口出错时 HTTP 状态码仍是 200，错误码在 body 的 errCode 里，
+// 所以必须显式检查，否则会报成“未识别到网页结果”而看不出真实原因。
+
+/**
+ * 把秘塔的错误码翻译成可读提示（纯函数）。errCode 为 0 或不存在时返回空串。
+ *
+ * @param {object} json
+ * @returns {string}
+ */
+export function describeMetasoError(json) {
+  const code = Number(json?.errCode ?? json?.code);
+  if (!Number.isFinite(code) || code === 0) return '';
+  if (code === 401) return '秘塔 API Key 无效或未生效（errCode 401），请在 metaso.cn 重新申请并保存 Key';
+  if (code === 402 || code === 403) return `秘塔账号额度不足或无权限（errCode ${code}），请检查余额与套餐`;
+  if (code === 429) return '秘塔请求过于频繁（errCode 429），请稍后重试';
+  const detail = stripHtml(json?.errMsg || json?.message || '');
+  return `秘塔接口返回错误 errCode ${code}${detail ? `：${detail}` : ''}`;
+}
 
 /**
  * 从秘塔响应里提取结果（纯函数，便于单测）。
@@ -292,7 +366,9 @@ async function searchMetaso(query, { apiKey, limit }) {
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({ question: query, lang: 'zh', stream: false }),
-  });
+  }, METASO_TIMEOUT_MS);
+  const metasoError = describeMetasoError(data);
+  if (metasoError) throw new Error(metasoError);
   const { results, keys } = extractMetasoResults(data, limit);
   if (!results.length) {
     throw new Error(`秘塔返回中未识别到网页结果（顶层字段：${keys || '空'}），请确认 Key 与套餐是否可用`);
@@ -300,7 +376,8 @@ async function searchMetaso(query, { apiKey, limit }) {
   return results;
 }
 
-async function searchTavily(query, { apiKey, limit }) {  const data = await fetchJson('https://api.tavily.com/search', {
+async function searchTavily(query, { apiKey, limit }) {
+  const data = await fetchJson('https://api.tavily.com/search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -314,42 +391,21 @@ async function searchTavily(query, { apiKey, limit }) {  const data = await fetc
   return normalizeSearchResults(data?.results || [], limit);
 }
 
-async function searchSerper(query, { apiKey, limit }) {  const data = await fetchJson('https://google.serper.dev/search', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-KEY': apiKey },
-    body: JSON.stringify({ q: query, num: limit }),
+// Bing：官方 Web Search API 已下线，这里走它的 RSS 输出（免 Key、响应快、结构稳定）。
+async function searchBing(query, { limit }) {
+  const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&count=${limit}`;
+  const response = await safeFetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
+      Accept: 'application/rss+xml,application/xml;q=0.9,text/xml;q=0.8,*/*;q=0.5',
+    },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  const organic = Array.isArray(data?.organic) ? data.organic : [];
-  return normalizeSearchResults(organic.map((item) => ({
-    title: item.title,
-    url: item.link,
-    snippet: item.snippet,
-  })), limit);
-}
-
-async function searchBrave(query, { apiKey, limit }) {
-  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${limit}`;
-  const data = await fetchJson(url, {
-    headers: { Accept: 'application/json', 'X-Subscription-Token': apiKey },
-  });
-  const items = Array.isArray(data?.web?.results) ? data.web.results : [];
-  return normalizeSearchResults(items.map((item) => ({
-    title: item.title,
-    url: item.url,
-    snippet: item.description,
-  })), limit);
-}
-
-async function searchSearxng(query, { baseUrl, limit }) {
-  const base = cleanText(baseUrl).replace(/\/+$/, '');
-  if (!base) throw new Error('SearXNG 需要填写实例地址');
-  const url = `${base}/search?q=${encodeURIComponent(query)}&format=json&safesearch=1`;
-  const data = await fetchJson(url, { headers: { Accept: 'application/json' } });
-  return normalizeSearchResults((data?.results || []).map((item) => ({
-    title: item.title,
-    url: item.url,
-    snippet: item.content,
-  })), limit);
+  if (!response.ok) throw new Error(`Bing 返回 ${response.status}`);
+  const xml = await readTextWithLimit(response, MAX_RESPONSE_BYTES);
+  const results = parseBingRss(xml, limit);
+  if (!results.length) throw new Error('Bing 未返回可解析的结果（可能被限流，可改用 DuckDuckGo）');
+  return results;
 }
 
 async function searchDuckDuckGo(query, { limit }) {
@@ -377,6 +433,8 @@ async function searchDuckDuckGo(query, { limit }) {
     }
   } catch (error) {
     lastError = error;
+    // 第一个端点直接超时，通常说明网络整个连不上 DDG，再试 lite 只会再等一个超时周期
+    if (error?.name === 'TimeoutError') throw error;
   }
 
   const response = await safeFetch(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, {
@@ -386,7 +444,7 @@ async function searchDuckDuckGo(query, { limit }) {
   if (!response.ok) throw new Error(`DuckDuckGo 返回 ${response.status}（${lastError?.message || 'HTML 端点不可用'}）`);
   const html = await readTextWithLimit(response, MAX_RESPONSE_BYTES);
   const parsed = parseDuckDuckGoLite(html, limit);
-  if (!parsed.length) throw new Error('DuckDuckGo 未返回可解析的结果（可能被限流，建议配置 Tavily/Serper）');
+  if (!parsed.length) throw new Error('DuckDuckGo 未返回可解析的结果（可能被限流，建议改用 Bing 或 Tavily）');
   return parsed;
 }
 
@@ -410,20 +468,15 @@ export async function webSearch(env, query, { limit, settings } = {}) {
   if (!keyword) {
     return { ok: false, provider, results: [], configured: true, error: '搜索词为空' };
   }
-  if (provider === 'none') {
-    return { ok: false, provider, results: [], configured: true, error: '未选择搜索后端' };
-  }
   if (providerNeedsKey(provider) && !resolved.apiKey) {
     return { ok: false, provider, results: [], configured: false, error: '未配置搜索 API Key' };
   }
 
   try {
     let results = [];
-    if (provider === 'metaso') results = await searchMetaso(keyword, { apiKey: resolved.apiKey, limit: safeLimit });
+    if (provider === 'bing') results = await searchBing(keyword, { limit: safeLimit });
     else if (provider === 'tavily') results = await searchTavily(keyword, { apiKey: resolved.apiKey, limit: safeLimit });
-    else if (provider === 'serper') results = await searchSerper(keyword, { apiKey: resolved.apiKey, limit: safeLimit });
-    else if (provider === 'brave') results = await searchBrave(keyword, { apiKey: resolved.apiKey, limit: safeLimit });
-    else if (provider === 'searxng') results = await searchSearxng(keyword, { baseUrl: resolved.baseUrl, limit: safeLimit });
+    else if (provider === 'metaso') results = await searchMetaso(keyword, { apiKey: resolved.apiKey, limit: safeLimit });
     else results = await searchDuckDuckGo(keyword, { limit: safeLimit });
 
     return {
@@ -434,15 +487,33 @@ export async function webSearch(env, query, { limit, settings } = {}) {
       error: '',
     };
   } catch (error) {
-    console.warn(`[web-search] ${provider} failed: ${error?.message || error}`);
+    const message = describeSearchError(provider, error);
+    console.warn(`[web-search] ${provider} failed: ${message}`);
     return {
       ok: false,
       provider,
       results: [],
       configured: true,
-      error: error?.message || String(error),
+      error: message,
     };
   }
+}
+
+/**
+ * 把底层异常（含 AbortSignal 超时）翻译成人看得懂的提示（纯函数）。
+ *
+ * @param {string} provider
+ * @param {Error} error
+ * @returns {string}
+ */
+export function describeSearchError(provider, error) {
+  const raw = String(error?.message || error || '');
+  const timedOut = error?.name === 'TimeoutError' || /aborted due to timeout|timed out|timeoute?d/i.test(raw);
+  if (timedOut) {
+    const seconds = Math.round(providerTimeoutMs(provider) / 1000);
+    return `搜索超时：${provider} 后端 ${seconds} 秒内没有返回。可稍后重试，或改用其他搜索后端`;
+  }
+  return raw || '搜索失败';
 }
 
 /**
@@ -501,7 +572,6 @@ export async function testWebSearch(env, payload = {}) {
   const merged = {
     ...saved,
     ...(payload.provider ? { provider: normalizeProvider(payload.provider) } : {}),
-    ...(payload.baseUrl !== undefined ? { baseUrl: cleanText(payload.baseUrl) } : {}),
     ...(payload.maxResults ? { maxResults: payload.maxResults } : {}),
     enabled: 'true',
   };

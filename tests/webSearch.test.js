@@ -5,6 +5,10 @@ import {
   stripHtml,
   parseDuckDuckGoHtml,
   parseDuckDuckGoLite,
+  parseBingRss,
+  decodeXmlEntities,
+  describeMetasoError,
+  describeSearchError,
   normalizeSearchResults,
   normalizeProvider,
   extractMetasoResults,
@@ -61,12 +65,65 @@ test('normalizeSearchResults 只保留 http(s) 结果并去重', () => {
   assert.equal(results[1].url, 'http://b.example/');
 });
 
-test('normalizeProvider 回退到已知后端', () => {
+test('normalizeProvider 回退到默认后端 Bing', () => {
   assert.equal(normalizeProvider('tavily'), 'tavily');
   assert.equal(normalizeProvider('TAVILY'), 'tavily');
   assert.equal(normalizeProvider('metaso'), 'metaso');
-  assert.equal(normalizeProvider('不存在'), 'duckduckgo');
-  assert.equal(normalizeProvider(''), 'duckduckgo');
+  assert.equal(normalizeProvider('bing'), 'bing');
+  assert.equal(normalizeProvider('duckduckgo'), 'duckduckgo');
+  assert.equal(normalizeProvider('不存在'), 'bing');
+  assert.equal(normalizeProvider(''), 'bing');
+  // 旧版本存过的后端（serper/brave/searxng/none）应回落到默认值
+  assert.equal(normalizeProvider('serper'), 'bing');
+  assert.equal(normalizeProvider('brave'), 'bing');
+  assert.equal(normalizeProvider('searxng'), 'bing');
+  assert.equal(normalizeProvider('none'), 'bing');
+});
+
+test('联网后端只保留 Bing / DuckDuckGo / Tavily / 秘塔，且首个为默认的 Bing', () => {
+  assert.deepEqual(WEB_SEARCH_PROVIDERS.map((item) => item.id), ['bing', 'duckduckgo', 'tavily', 'metaso']);
+  assert.equal(WEB_SEARCH_PROVIDERS[0].needsKey, false, 'Bing 免 Key');
+  assert.equal(WEB_SEARCH_PROVIDERS.find((item) => item.id === 'tavily').needsKey, true);
+});
+
+test('解析 Bing RSS 结果（实体解码 + CDATA + 跳过无效条目）', () => {
+  const xml = `<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel>
+    <title>Bing: cloudflare workers</title>
+    <item><title>Cloudflare &amp; Workers</title><link>https://www.cloudflare.com/</link><description>Build for the agent era&#39;s edge.</description></item>
+    <item><title><![CDATA[D1 文档]]></title><link>https://developers.cloudflare.com/d1/</link><description>SQLite at the edge</description></item>
+    <item><title>缺少链接</title><description>无 link</description></item>
+  </channel></rss>`;
+  const results = parseBingRss(xml, 5);
+  assert.equal(results.length, 2);
+  assert.equal(results[0].title, 'Cloudflare & Workers');
+  assert.equal(results[0].snippet, "Build for the agent era's edge.");
+  assert.equal(results[1].url, 'https://developers.cloudflare.com/d1/');
+  assert.equal(results[1].snippet, 'SQLite at the edge');
+});
+
+test('decodeXmlEntities 处理命名实体、十进制/十六进制实体与 CDATA', () => {
+  assert.equal(decodeXmlEntities('&lt;a&gt; &amp; &#39;b&#39;'), "<a> & 'b'");
+  assert.equal(decodeXmlEntities('&#x4e2d;文'), '中文');
+  assert.equal(decodeXmlEntities('<![CDATA[原样 <b>保留</b>]]>'), '原样 <b>保留</b>');
+  assert.equal(decodeXmlEntities('&#xzz;'), '&#xzz;');
+});
+
+test('秘塔错误码翻译成人话（接口 200 但 body 带 errCode）', () => {
+  assert.equal(describeMetasoError({ errCode: 0 }), '');
+  assert.equal(describeMetasoError({ data: { webpages: [] } }), '');
+  assert.match(describeMetasoError({ errCode: 401 }), /Key 无效/);
+  assert.match(describeMetasoError({ errCode: 402 }), /额度不足/);
+  assert.match(describeMetasoError({ errCode: 500, errMsg: 'boom' }), /errCode 500：boom/);
+});
+
+test('搜索超时错误提示不再直接抛出 AbortSignal 原文', () => {
+  const timeout = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+  const message = describeSearchError('metaso', timeout);
+  assert.match(message, /搜索超时/);
+  assert.match(message, /metaso/);
+  assert.match(message, /25/);
+  assert.doesNotMatch(message, /aborted/);
+  assert.equal(describeSearchError('bing', new Error('Bing 返回 429')), 'Bing 返回 429');
 });
 
 test('秘塔搜索后端已注册且需要 Key', () => {
