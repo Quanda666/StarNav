@@ -612,6 +612,16 @@ export const adminHtml = `<!DOCTYPE html>
               <label for="aiSystemPrompt">系统提示词</label>
               <textarea id="aiSystemPrompt" rows="5" placeholder="定义大模型回复风格和规则"></textarea>
             </div>
+            <div>
+              <label for="aiTimeoutMs">超时时间（毫秒）</label>
+              <input type="number" id="aiTimeoutMs" min="5000" max="110000" step="1000" placeholder="60000">
+              <small class="category-hint">前台一次问答比后台测试要重得多（多轮历史 + 检索结果）。出现「模型调用超时」就调大；建议 60000~110000。</small>
+            </div>
+            <div>
+              <label for="aiMaxTokens">输出上限（max_tokens）</label>
+              <input type="number" id="aiMaxTokens" min="0" max="8000" step="100" placeholder="800">
+              <small class="category-hint">限制单次回答长度，避免长输出拖超时；填 0 表示不发送该字段（部分推理模型只接受 max_completion_tokens）。</small>
+            </div>
           </div>
           <div class="ai-actions">
             <button type="button" id="saveAiSettings">保存 API 设置</button>

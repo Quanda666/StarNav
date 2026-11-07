@@ -48,6 +48,29 @@ export async function setSetting(env, key, value) {
   `).bind(normalizedKey, value === undefined || value === null ? '' : String(value)).run();
 }
 
+/**
+ * 批量写入设置项。
+ *
+ * 后台保存 AI 配置一次要写 7 个 key，逐个 await 就是 7 次 D1 往返；
+ * 用 batch 一次提交，既省往返也保证原子性（不会出现「baseUrl 改了但 model 没改」的中间态）。
+ *
+ * @param {object} env
+ * @param {Record<string, string|number|boolean>} entries
+ */
+export async function setSettings(env, entries = {}) {
+  const statements = Object.entries(entries)
+    .map(([key, value]) => [cleanText(key), value])
+    .filter(([key]) => Boolean(key))
+    .map(([key, value]) => env.NAV_DB.prepare(`
+      INSERT INTO settings (key, value)
+      VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).bind(key, value === undefined || value === null ? '' : String(value)));
+
+  if (!statements.length) return;
+  await env.NAV_DB.batch(statements);
+}
+
 export async function deleteSetting(env, key) {
   const normalizedKey = cleanText(key);
   if (!normalizedKey) return;

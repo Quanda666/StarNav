@@ -1,7 +1,7 @@
 import { cleanText } from '../lib/utils.js';
 import { decryptSecret, encryptSecret } from '../lib/crypto.js';
 import { getBeijingParts, BEIJING_TIMEZONE_LABEL } from '../lib/datetime.js';
-import { getSetting, setSetting } from './settingsService.js';
+import { getSetting, setSetting, setSettings } from './settingsService.js';
 import { canAccessSite, getSite, searchSites, getSiteAnalytics } from './siteService.js';
 import { listCategories } from './categoryService.js';
 import { listTags, loadTagProfile } from './tagService.js';
@@ -9,11 +9,28 @@ import { getSiteStats, formatStatsForPrompt, describeSiteStats } from './statsSe
 import { webSearch, getWebSearchSettings, fetchPageDigest } from './webSearchService.js';
 
 const AI_SETTING_PREFIX = 'ai.';
+
+// 模型调用的默认预算。
+//
+// 30 秒是历史值，实际只够「后台测试连接」那种一问一答：提示词几百字符、
+// 模型只回一句。而前台小助理一次请求要带上多条 system、多轮历史、站内检索结果、
+// 站点规模快照、联网结果，提示词常在 3k~10k 字符；再叠加推理型/中转型模型的长输出，
+// 30 秒经常不够，于是表现为「后台测试成功、前台永远 The operation was aborted
+// due to timeout」。因此把超时和输出长度都做成可配置项，默认值按前台场景放宽。
+const DEFAULT_CHAT_TIMEOUT_MS = 60000;
+const MAX_AI_TIMEOUT_MS = 110000; // 留出余量，避免撞上 Cloudflare 的 100 秒出站限制
+const MIN_AI_TIMEOUT_MS = 5000;
+// 输出上限：给模型一个明确的收尾点，长回答不再无限拖时间
+const DEFAULT_MAX_TOKENS = 800;
+const MAX_MAX_TOKENS = 8000;
+
 const DEFAULT_AI_SETTINGS = {
   enabled: 'false',
   apiKey: '',
   baseUrl: 'https://api.openai.com/v1/chat/completions',
   model: 'gpt-4o-mini',
+  timeoutMs: String(DEFAULT_CHAT_TIMEOUT_MS),
+  maxTokens: String(DEFAULT_MAX_TOKENS),
   systemPrompt: '你是星漫旅站的 AI 书签助理。你的首要任务是基于“本站书签检索结果”回答用户。检索结果是事实来源，不能编造不存在的书签、分类、标签或链接；不能说出与检索结果相反的结论。若检索结果为空，请明确说明本站没有找到相关书签，并建议用户换关键词。若用户询问“所有、全部、包含某字、某分类、某标签、某链接”等事实型问题，必须逐条依据检索结果回答。回答要简洁、准确、友好；只有在明确说明“以下是通用建议，不代表本站已有书签”时，才可以补充常识建议。请使用中文纯文本或简单编号列表回答，避免使用 Markdown 加粗星号。',
 };
 
@@ -21,13 +38,51 @@ function boolString(value) {
   return String(value) === 'true' ? 'true' : 'false';
 }
 
+function toInt(value, fallback, { min = 1, max = 100000 } = {}) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/**
+ * 解析实际使用的超时时间（纯函数）。
+ *
+ * @param {object} settings
+ * @param {number} [fallback]
+ * @returns {number} 毫秒
+ */
+export function resolveAiTimeoutMs(settings = {}, fallback = DEFAULT_CHAT_TIMEOUT_MS) {
+  return toInt(settings?.timeoutMs, fallback, { min: MIN_AI_TIMEOUT_MS, max: MAX_AI_TIMEOUT_MS });
+}
+
+/**
+ * 解析输出上限（纯函数）。返回 0 表示不发送 max_tokens 字段
+ * （部分推理模型只接受 max_completion_tokens，靠后台填 0 关闭）。
+ *
+ * @param {object} settings
+ * @returns {number}
+ */
+export function resolveAiMaxTokens(settings = {}) {
+  const raw = cleanText(settings?.maxTokens);
+  // 只有显式填 0 才表示「不发送该字段」；空字符串等于没配，走默认值。
+  // （Number('') 是 0，不区分会把「留空」误当成「关闭」）
+  if (raw === '0') return 0;
+  return toInt(raw, DEFAULT_MAX_TOKENS, { min: 1, max: MAX_MAX_TOKENS });
+}
+
 export async function getAiSettings(env, { includeSecret = false } = {}) {
+  // 逐项 await 会产生 7 次串行 KV/D1 往返；前台一次问答本来就要发很多次查询，
+  // 这里改成并行，省下来的延迟直接体现为用户等待时间。
+  const entries = Object.entries(DEFAULT_AI_SETTINGS);
+  const values = await Promise.all(
+    entries.map(([key, defaultValue]) => getSetting(env, `${AI_SETTING_PREFIX}${key}`, defaultValue)),
+  );
   const settings = {};
-  for (const [key, defaultValue] of Object.entries(DEFAULT_AI_SETTINGS)) {
-    settings[key] = await getSetting(env, `${AI_SETTING_PREFIX}${key}`, defaultValue);
-  }
+  entries.forEach(([key], index) => { settings[key] = values[index]; });
 
   settings.enabled = boolString(settings.enabled);
+  settings.timeoutMs = String(resolveAiTimeoutMs(settings));
+  settings.maxTokens = String(resolveAiMaxTokens(settings));
   settings.configured = Boolean(settings.apiKey);
   if (includeSecret) {
     settings.apiKey = await decryptSecret(env, settings.apiKey);
@@ -43,11 +98,17 @@ export async function updateAiSettings(env, payload = {}) {
   const baseUrl = cleanText(payload.baseUrl) || DEFAULT_AI_SETTINGS.baseUrl;
   const model = cleanText(payload.model) || DEFAULT_AI_SETTINGS.model;
   const systemPrompt = cleanText(payload.systemPrompt) || DEFAULT_AI_SETTINGS.systemPrompt;
+  const timeoutMs = String(resolveAiTimeoutMs(payload, DEFAULT_CHAT_TIMEOUT_MS));
+  const maxTokens = String(resolveAiMaxTokens(payload));
 
-  await setSetting(env, `${AI_SETTING_PREFIX}enabled`, enabled);
-  await setSetting(env, `${AI_SETTING_PREFIX}baseUrl`, baseUrl);
-  await setSetting(env, `${AI_SETTING_PREFIX}model`, model);
-  await setSetting(env, `${AI_SETTING_PREFIX}systemPrompt`, systemPrompt);
+  await setSettings(env, {
+    [`${AI_SETTING_PREFIX}enabled`]: enabled,
+    [`${AI_SETTING_PREFIX}baseUrl`]: baseUrl,
+    [`${AI_SETTING_PREFIX}model`]: model,
+    [`${AI_SETTING_PREFIX}systemPrompt`]: systemPrompt,
+    [`${AI_SETTING_PREFIX}timeoutMs`]: timeoutMs,
+    [`${AI_SETTING_PREFIX}maxTokens`]: maxTokens,
+  });
 
   const apiKey = cleanText(payload.apiKey);
   if (apiKey && apiKey !== '********') {
@@ -65,6 +126,13 @@ function normalizeAiSettingsPayload(savedSettings, payload = {}) {
     baseUrl: cleanText(payload.baseUrl) || savedSettings.baseUrl || DEFAULT_AI_SETTINGS.baseUrl,
     model: cleanText(payload.model) || savedSettings.model || DEFAULT_AI_SETTINGS.model,
     systemPrompt: cleanText(payload.systemPrompt) || savedSettings.systemPrompt || DEFAULT_AI_SETTINGS.systemPrompt,
+    timeoutMs: String(resolveAiTimeoutMs(
+      cleanText(payload.timeoutMs) ? payload : savedSettings,
+      resolveAiTimeoutMs(savedSettings),
+    )),
+    maxTokens: String(resolveAiMaxTokens(
+      cleanText(payload.maxTokens) ? payload : savedSettings,
+    )),
     apiKey: apiKey && apiKey !== '********' ? apiKey : savedSettings.apiKey,
   };
 }
@@ -458,25 +526,33 @@ async function retrieveSitesForAi(env, { plan, limit = 16, adminAuthed = false, 
   plan.keywords.forEach((keyword, index) => pushQuery(keyword, 1 + Math.max(0, (8 - index)) * 0.12, `关键词「${keyword}」`));
 
   const merged = new Map();
-  for (const query of queries.slice(0, 12)) {
-    let results = [];
-    try {
-      results = await searchSites(env, {
-        keyword: query.keyword,
-        limit: Math.max(10, limit),
-        includePrivate: privateUnlocked,
-        adminAuthed,
-        privateUnlocked,
-      });
-    } catch (error) {
-      console.warn(`[ai] 检索失败 keyword="${query.keyword.slice(0, 40)}": ${error.message}`);
-      continue;
-    }
+  // 原来 12 路检索是逐个 await 的：每次 searchSites 内部还要再查一次标签，
+  // 等于 24+ 次 D1 往返串行排队。前台本来就慢在“等”，这里改成小并发（4 路）。
+  // 保持结果按 queries 原顺序合并，打分与排序逻辑完全不变。
+  const RUN_CONCURRENCY = 4;
+  const queue = queries.slice(0, 12);
+  const results = new Array(queue.length).fill(null);
 
-    const hitsCount = (results || []).length;
+  for (let i = 0; i < queue.length; i += RUN_CONCURRENCY) {
+    const slice = queue.slice(i, i + RUN_CONCURRENCY);
+    const settled = await Promise.all(slice.map((query) => searchSites(env, {
+      keyword: query.keyword,
+      limit: Math.max(10, limit),
+      includePrivate: privateUnlocked,
+      adminAuthed,
+      privateUnlocked,
+    }).catch((error) => {
+      console.warn(`[ai] 检索失败 keyword="${query.keyword.slice(0, 40)}": ${error.message}`);
+      return [];
+    })));
+    settled.forEach((rows, offset) => { results[i + offset] = rows || []; });
+  }
+
+  queue.forEach((query, queryIndex) => {
+    const hitsCount = (results[queryIndex] || []).length;
     // 命中数量越少的查询越「独有」，同等条件下应获得更高的区分度权重
     const specificity = hitsCount > 0 ? 1 + Math.min(0.6, 6 / (hitsCount + 3)) : 1;
-    for (const site of results || []) {
+    for (const site of results[queryIndex] || []) {
       const base = Number(site._score) || 0;
       const gained = base * query.weight * specificity;
       const existing = merged.get(site.id);
@@ -494,7 +570,7 @@ async function retrieveSitesForAi(env, { plan, limit = 16, adminAuthed = false, 
         });
       }
     }
-  }
+  });
 
   return [...merged.values()]
     .map((site) => {
@@ -542,9 +618,16 @@ function extractFirstUrl(message = '') {
   return match ? match[0].replace(/[.,;:!?]+$/, '') : '';
 }
 
+// 历史消息的总字符预算。
+//
+// 原来只限制「最多 12 条 × 每条 1200 字符」，理论上一轮能带 1.4 万字符历史，
+// 再叠加检索结果与站点快照，提示词会轻松破 2 万字符。prefill 越长模型越慢，
+// 这是前台比后台测试慢好几倍的直接原因之一。这里改成按总预算从新到旧取。
+const HISTORY_MAX_CHARS = 3000;
+
 function sanitizeHistory(history = [], maxTurns = 6) {
   if (!Array.isArray(history)) return [];
-  return history
+  const normalized = history
     .filter((item) => item && (item.role === 'user' || item.role === 'assistant'))
     .map((item) => ({
       role: item.role,
@@ -552,6 +635,19 @@ function sanitizeHistory(history = [], maxTurns = 6) {
     }))
     .filter((item) => item.content)
     .slice(-maxTurns * 2);
+
+  // 从最新的往前收，超出预算就停；保底至少保留最后一轮，
+  // 否则指代类追问（「它」「刚才那个」）会失去上下文。
+  const kept = [];
+  let used = 0;
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    const item = normalized[i];
+    const cost = item.content.length;
+    if (used + cost > HISTORY_MAX_CHARS && kept.length >= 2) break;
+    kept.unshift(item);
+    used += cost;
+  }
+  return kept;
 }
 
 function detectBookmarkIntent(message) {
@@ -667,7 +763,7 @@ async function callOpenAiCompatible({ settings, message, context, history = [], 
   const systemMessages = [
     { role: 'system', content: settings.systemPrompt },
     { role: 'system', content: '事实性约束：你正在做 RAG 问答。“本站书签检索结果”是唯一可信的本站数据源。回答书签是否存在、在哪个分类、链接是什么、包含某字/某词的所有书签、某分类/标签有哪些等事实型问题时，只能使用检索结果中的条目。检索结果为空时必须说本站未找到；检索结果非空时不得说未检索到。不要输出检索结果中不存在的名称、分类、标签、URL。' },
-    { role: 'system', content: '输出格式要求：请使用中文纯文本回答；可以使用编号列表，但不要使用 Markdown 加粗、标题符号或多余星号。不要把“**”输出给用户。' },
+    { role: 'system', content: '输出格式要求：请使用中文纯文本回答；可以使用编号列表，但不要使用 Markdown 加粗、标题符号或多余星号。不要把“**”输出给用户。回答尽量控制在 400 字以内。' },
     ...extraSystem.filter(Boolean).map((content) => ({ role: 'system', content })),
   ];
 
@@ -682,18 +778,60 @@ async function callOpenAiCompatible({ settings, message, context, history = [], 
     messages.splice(messages.length - 1, 0, { role: 'system', content: `本站书签检索结果：\n${context}` });
   }
 
+  const timeoutMs = resolveAiTimeoutMs(settings);
+  const maxTokens = resolveAiMaxTokens(settings);
+  const body = {
+    model: settings.model,
+    messages,
+    temperature,
+  };
+  // 只给一个明确的收尾点，避免模型长篇输出把时间拖爆；后台可填 0 关闭
+  if (maxTokens > 0) body.max_tokens = maxTokens;
+
+  // 超时重试：只重试「快速失败」。
+  //
+  // 网关抖动 / 连接被重置通常几百毫秒内就失败，重试一次往往能通；
+  // 但如果第一次已经等满了整个超时（说明模型真的慢），再重试一次只会把用户
+  // 的等待翻倍（60s → 120s），既不会成功也会拖爆 Worker。因此这里用总预算控制：
+  //   - 重试只发生在已用时间 < 超时的一半时；
+  //   - 第二次尝试只能用剩余预算；
+  //   - 总耗时永远不超过 timeoutMs。
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const startedAt = Date.now();
+    const remaining = deadline - startedAt;
+    if (remaining < MIN_AI_TIMEOUT_MS) break;
+    try {
+      return await requestChatCompletion({ settings, body, timeoutMs: remaining });
+    } catch (error) {
+      lastError = error;
+      const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      if (!timedOut || attempt === 2) throw error;
+      const spent = Date.now() - startedAt;
+      // 等满了超时（或已用超过一半预算）→ 模型是真的慢，重试无意义
+      if (spent >= timeoutMs / 2) throw error;
+      console.warn(`[ai] 模型请求在 ${spent}ms 内失败（超时 ${timeoutMs}ms），重试一次`);
+    }
+  }
+  throw lastError || new Error('AI provider request failed');
+}
+
+/**
+ * 真正发一次请求并解析出文本。抽出来是为了让 callOpenAiCompatible 能重试。
+ *
+ * @param {{settings:object, body:object, timeoutMs:number}} options
+ * @returns {Promise<string>}
+ */
+async function requestChatCompletion({ settings, body, timeoutMs }) {
   const response = await fetch(settings.baseUrl, {
     method: 'POST',
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${settings.apiKey}`,
     },
-    body: JSON.stringify({
-      model: settings.model,
-      messages,
-      temperature,
-    }),
+    body: JSON.stringify(body),
   });
 
   if (!response.ok) {
@@ -1385,6 +1523,11 @@ export async function testAiSettings(env, payload = {}) {
   if (!settings.baseUrl) throw new Error('请先填写接口地址');
   if (!settings.model) throw new Error('请先填写模型名称');
 
+  // 后台测试只用「一问一答」的极短提示词，而前台问答要带上多轮历史、
+  // 检索结果、站点快照，请求体经常是测试的 4~10 倍，耗时也相应拉长。
+  // 所以测试成功并不代表前台不会超时。这里把前台实际使用的超时与输出上限
+  // 也一并回给前端，便于对照排查。
+  const startedAt = Date.now();
   const answer = await callOpenAiCompatible({
     settings,
     message: '请只回复：连接成功',
@@ -1396,6 +1539,9 @@ export async function testAiSettings(env, payload = {}) {
     model: settings.model,
     baseUrl: settings.baseUrl,
     answer: answer.slice(0, 120),
+    elapsedMs: Date.now() - startedAt,
+    timeoutMs: resolveAiTimeoutMs(settings),
+    maxTokens: resolveAiMaxTokens(settings),
   };
 }
 
@@ -1723,22 +1869,28 @@ export async function chatWithAiAssistant(env, request, {
     preference: webSearchPreference,
   });
 
-  let webResults = [];
-  let webError = '';
-  let webProvider = '';
-  if (webDecision.use) {
-    const searchResult = await webSearch(env, cleanMessage, { settings: searchSettings });
-    webResults = searchResult.results || [];
-    webProvider = searchResult.provider || '';
-    webError = searchResult.ok ? '' : (searchResult.error || '');
-  }
-
+  // 联网搜索与页面抓取互不依赖，并行发起。
+  // 原先串行：先等联网（Bing 9s / 秘塔 25s），再等抓页（9s），
+  // 光这两步就可能吃掉 30 秒以上，模型还没开始回话就超时了。
   const urlInMessage = extractFirstUrl(cleanMessage);
-  let pageDigest = null;
-  if (urlInMessage && !sites.some((site) => site.url === urlInMessage)) {
-    const digest = await fetchPageDigest(urlInMessage);
-    if (digest.ok) pageDigest = digest;
-  }
+  const needDigest = Boolean(urlInMessage) && !sites.some((site) => site.url === urlInMessage);
+
+  const [searchResult, digest] = await Promise.all([
+    webDecision.use
+      ? webSearch(env, cleanMessage, { settings: searchSettings }).catch((error) => ({
+        ok: false,
+        provider: searchSettings.provider,
+        results: [],
+        error: error?.message || String(error),
+      }))
+      : null,
+    needDigest ? fetchPageDigest(urlInMessage) : null,
+  ]);
+
+  const webResults = searchResult?.results || [];
+  const webProvider = searchResult?.provider || '';
+  const webError = searchResult && !searchResult.ok ? (searchResult.error || '') : '';
+  const pageDigest = digest?.ok ? digest : null;
 
   const context = formatSiteContext(sites);
   const settings = await getAiSettings(env, { includeSecret: true });
@@ -1823,7 +1975,7 @@ export async function chatWithAiAssistant(env, request, {
     return {
       code: 200,
       data: {
-        answer: `${fallback.answer}\n\n（AI 模型暂时调用失败，已先返回本站检索结果。错误：${error.message}）`,
+        answer: `${fallback.answer}\n\n（${describeAiFailure(error, { timeoutMs: resolveAiTimeoutMs(settings) })}）`,
         mode: 'fallback',
         sites,
         sources: sites.map(siteToSource),
@@ -1835,4 +1987,48 @@ export async function chatWithAiAssistant(env, request, {
       },
     };
   }
+}
+
+/**
+ * 把模型调用的底层异常翻译成用户能看懂、能自己动手排查的提示（纯函数）。
+ *
+ * 原先直接把 error.message 拼进回答，用户只看到
+ * “The operation was aborted due to timeout”，既不知道等了多少秒，
+ * 也不知道该调哪里。这里按错误类型给出可操作的建议。
+ *
+ * @param {Error} error
+ * @param {{timeoutMs?: number}} [options]
+ * @returns {string}
+ */
+export function describeAiFailure(error, { timeoutMs = DEFAULT_CHAT_TIMEOUT_MS } = {}) {
+  const raw = String(error?.message || error || '');
+  const seconds = Math.round(timeoutMs / 1000);
+  const timedOut = error?.name === 'TimeoutError'
+    || error?.name === 'AbortError'
+    || /aborted due to timeout|timed out|timeoute?d/i.test(raw);
+
+  if (timedOut) {
+    return `AI 模型 ${seconds} 秒内没有返回，已先给出本站检索结果。`
+      + '常见原因是接口中转排队、模型在长思考，或提示词过长。'
+      + '可在后台「AI 接口」调大超时时间、调小输出上限，或换一个更快的模型。';
+  }
+  if (/AI provider error: 401|invalid.*api.*key|unauthorized/i.test(raw)) {
+    return 'AI 接口鉴权失败（Key 无效或无权限）。请到后台「AI 接口」重新填写 API Key。';
+  }
+  if (/AI provider error: 404|model.*not.*found/i.test(raw)) {
+    return 'AI 接口返回 404：模型名或接口地址可能填错了。请用后台「获取模型」核对模型名，并确认接口地址以 /chat/completions 结尾。';
+  }
+  if (/AI provider error: 429|rate.?limit/i.test(raw)) {
+    return 'AI 接口限流或额度用尽（429）。请稍后重试，或检查中转账号的余额与并发限制。';
+  }
+  if (/AI provider error: 5\d\d/i.test(raw)) {
+    return `AI 服务端报错：${raw.slice(0, 160)}。通常是上游模型服务不稳定，稍后重试即可。`;
+  }
+  if (/empty answer/i.test(raw)) {
+    return 'AI 接口返回了空内容。可能是模型被安全策略拦截，或输出上限（max_tokens）设得太小。';
+  }
+  if (/fetch failed|network|ENOTFOUND|ECONNREFUSED/i.test(raw)) {
+    return '连不上 AI 接口地址：请检查接口地址是否可从公网访问（本地地址如 127.0.0.1 / localhost 在 Worker 里不可用）。';
+  }
+  return `AI 模型暂时调用失败，已先返回本站检索结果。错误：${raw.slice(0, 200)}`;
 }

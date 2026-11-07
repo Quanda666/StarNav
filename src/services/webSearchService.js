@@ -63,10 +63,13 @@ function providerTimeoutMs(provider) {
  * @param {{includeSecret?: boolean}} [options]
  */
 export async function getWebSearchSettings(env, { includeSecret = false } = {}) {
+  // 并行读取：逐项 await 在问答链路上会白白多叠几次 D1 往返。
+  const entries = Object.entries(DEFAULT_WEB_SEARCH_SETTINGS);
+  const values = await Promise.all(
+    entries.map(([key, defaultValue]) => getSetting(env, `${SEARCH_PREFIX}${key}`, defaultValue)),
+  );
   const settings = {};
-  for (const [key, defaultValue] of Object.entries(DEFAULT_WEB_SEARCH_SETTINGS)) {
-    settings[key] = await getSetting(env, `${SEARCH_PREFIX}${key}`, defaultValue);
-  }
+  entries.forEach(([key], index) => { settings[key] = values[index]; });
   settings.enabled = boolString(settings.enabled);
   settings.autoMode = boolString(settings.autoMode);
   settings.provider = normalizeProvider(settings.provider);
